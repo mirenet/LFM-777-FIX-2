@@ -16,6 +16,8 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLDecoder;
 import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -25,6 +27,9 @@ public class AllowCors {
     private final WebView webView;
     private final String fallbackUserAgent;
     private volatile String cachedWebViewUserAgent = "";
+
+    private final Semaphore fetchSlots = new Semaphore(1);
+    private final ConcurrentHashMap<String, HttpURLConnection> activeConnections = new ConcurrentHashMap<>();
 
     private static final String FETCH_BRIDGE_JS =
             "(() => {" +
@@ -54,25 +59,41 @@ public class AllowCors {
             "    return new Promise((resolve, reject) => {" +
             "      const id = 'cors_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);" +
             "      let settled = false;" +
+            "      let onAbort = null;" +
             "      const cleanup = () => {" +
-            "        delete window.__corsFetchCbs[id];" +
+            "        if (window.__corsFetchCbs && id in window.__corsFetchCbs) {" +
+            "          delete window.__corsFetchCbs[id];" +
+            "        }" +
             "        if (signal && onAbort) {" +
-            "          signal.removeEventListener('abort', onAbort);" +
+            "          try { signal.removeEventListener('abort', onAbort); } catch (ignored) {}" +
+            "          onAbort = null;" +
             "        }" +
             "      };" +
-            "      const onAbort = () => {" +
+            "      onAbort = () => {" +
             "        if (settled) return;" +
             "        settled = true;" +
             "        cleanup();" +
+            "        try {" +
+            "          if (typeof window.AllowCORSBridge.abortFetch === 'function') {" +
+            "            window.AllowCORSBridge.abortFetch(id);" +
+            "          }" +
+            "        } catch (ignored) {}" +
             "        reject(new DOMException('The operation was aborted.', 'AbortError'));" +
             "      };" +
             "      if (signal) {" +
             "        signal.addEventListener('abort', onAbort, { once: true });" +
             "      }" +
             "      window.__corsFetchCbs[id] = (status, bodyPayload, contentType, suggestedFilename, isNetworkError) => {" +
-            "        if (settled) return;" +
+            "        const cb = window.__corsFetchCbs[id];" +
+            "        if (window.__corsFetchCbs && id in window.__corsFetchCbs) {" +
+            "          delete window.__corsFetchCbs[id];" +
+            "        }" +
+            "        if (!cb || settled) return;" +
             "        settled = true;" +
-            "        cleanup();" +
+            "        if (signal && onAbort) {" +
+            "          try { signal.removeEventListener('abort', onAbort); } catch (ignored) {}" +
+            "          onAbort = null;" +
+            "        }" +
             "        if (isNetworkError) {" +
             "          reject(new TypeError(bodyPayload || 'Failed to fetch'));" +
             "          return;" +
@@ -80,11 +101,17 @@ public class AllowCors {
             "        const mime = contentType || 'text/plain; charset=UTF-8';" +
             "        const headers = { 'Content-Type': mime };" +
             "        if (suggestedFilename) headers['X-Suggested-Filename'] = suggestedFilename;" +
-            "        resolve(new Response(bodyPayload, {" +
-            "          status: status," +
-            "          statusText: status >= 200 && status < 300 ? 'OK' : 'Error'," +
-            "          headers: headers" +
-            "        }));" +
+            "        const payload = bodyPayload ?? '';" +
+            "        bodyPayload = null;" +
+            "        try {" +
+            "          resolve(new Response(payload, {" +
+            "            status: status," +
+            "            statusText: status >= 200 && status < 300 ? 'OK' : 'Error'," +
+            "            headers: headers" +
+            "          }));" +
+            "        } catch (err) {" +
+            "          reject(err);" +
+            "        }" +
             "      };" +
             "      try {" +
             "        const method = (init && init.method) || (typeof input === 'object' && input && input.method) || 'GET';" +
@@ -158,17 +185,36 @@ public class AllowCors {
 
     @Keep
     @JavascriptInterface
+    public void abortFetch(String callbackId) {
+        if (callbackId == null || callbackId.isEmpty()) return;
+        HttpURLConnection conn = activeConnections.remove(callbackId);
+        if (conn != null) {
+            new Thread(() -> {
+                try {
+                    conn.disconnect();
+                } catch (Exception ignored) {}
+            }).start();
+        }
+    }
+
+    @Keep
+    @JavascriptInterface
     public void fetchWithFragmentUa(String fullUrl, String method, String callbackId) {
         refreshWebViewUserAgent();
 
         new Thread(() -> {
+            boolean acquired = false;
             int statusCode = 0;
             String body = "";
             String responseContentType = null;
             String suggestedFilename = "";
             boolean isNetworkError = false;
+            HttpURLConnection connection = null;
 
             try {
+                fetchSlots.acquire();
+                acquired = true;
+
                 String[] mainParts = fullUrl.split("#", 2);
                 String cleanUrlStr = mainParts[0];
                 String fragment = mainParts.length > 1 ? mainParts[1] : "";
@@ -183,8 +229,8 @@ public class AllowCors {
                     } catch (Exception ignored) {}
                 }
 
-                int connectTimeoutMs = 10000;
-                int readTimeoutMs = 10000;
+                int connectTimeoutMs = 0;
+                int readTimeoutMs = 0;
                 if (!fragment.isEmpty() && fragment.contains("tm=")) {
                     try {
                         String[] tmParts = fragment.split("tm=", 2);
@@ -211,7 +257,11 @@ public class AllowCors {
                 boolean isHtmlMode = lowerUa.contains("mozilla");
 
                 URL url = new URL(cleanUrlStr);
-                HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+                connection = (HttpURLConnection) url.openConnection();
+                if (callbackId != null && !callbackId.isEmpty()) {
+                    activeConnections.put(callbackId, connection);
+                }
+
                 String reqMethod = (method != null && !method.trim().isEmpty()) ? method.trim().toUpperCase(Locale.ROOT) : "GET";
                 connection.setRequestMethod(reqMethod);
                 if (!finalUa.isEmpty()) {
@@ -266,6 +316,18 @@ public class AllowCors {
                 body = "Failed to fetch";
                 responseContentType = "text/plain; charset=utf-8";
                 suggestedFilename = "";
+            } finally {
+                if (callbackId != null && !callbackId.isEmpty()) {
+                    activeConnections.remove(callbackId);
+                }
+                if (connection != null) {
+                    try {
+                        connection.disconnect();
+                    } catch (Exception ignored) {}
+                }
+                if (acquired) {
+                    fetchSlots.release();
+                }
             }
 
             final int finalStatus = statusCode;
