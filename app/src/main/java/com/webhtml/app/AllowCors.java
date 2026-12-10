@@ -17,6 +17,8 @@ import java.net.URL;
 import java.net.URLDecoder;
 import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -29,7 +31,16 @@ public class AllowCors {
     private volatile String cachedWebViewUserAgent = "";
 
     private final Semaphore fetchSlots = new Semaphore(1);
+    private final ExecutorService fetchExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService disconnectExecutor = Executors.newSingleThreadExecutor();
     private final ConcurrentHashMap<String, HttpURLConnection> activeConnections = new ConcurrentHashMap<>();
+
+    private static final Pattern FILENAME_STAR_PATTERN =
+            Pattern.compile("filename\\*=[^']*'[^']*'([^;\\s]+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern FILENAME_QUOTED_PATTERN =
+            Pattern.compile("filename\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+    private static final Pattern FILENAME_PLAIN_PATTERN =
+            Pattern.compile("filename\\s*=\\s*([^;\\s]+)", Pattern.CASE_INSENSITIVE);
 
     private static final String FETCH_BRIDGE_JS =
             "(() => {" +
@@ -167,15 +178,15 @@ public class AllowCors {
     private static String extractFilenameFromContentDisposition(String disposition) {
         if (disposition == null || disposition.trim().isEmpty()) return "";
         try {
-            Matcher starMatcher = Pattern.compile("filename\\*=[^']*'[^']*'([^;\\s]+)", Pattern.CASE_INSENSITIVE).matcher(disposition);
+            Matcher starMatcher = FILENAME_STAR_PATTERN.matcher(disposition);
             if (starMatcher.find()) {
                 return URLDecoder.decode(starMatcher.group(1).replace("\"", "").trim(), "UTF-8");
             }
-            Matcher quotedMatcher = Pattern.compile("filename\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE).matcher(disposition);
+            Matcher quotedMatcher = FILENAME_QUOTED_PATTERN.matcher(disposition);
             if (quotedMatcher.find()) {
                 return quotedMatcher.group(1).trim();
             }
-            Matcher plainMatcher = Pattern.compile("filename\\s*=\\s*([^;\\s]+)", Pattern.CASE_INSENSITIVE).matcher(disposition);
+            Matcher plainMatcher = FILENAME_PLAIN_PATTERN.matcher(disposition);
             if (plainMatcher.find()) {
                 return plainMatcher.group(1).replace("\"", "").trim();
             }
@@ -189,11 +200,11 @@ public class AllowCors {
         if (callbackId == null || callbackId.isEmpty()) return;
         HttpURLConnection conn = activeConnections.remove(callbackId);
         if (conn != null) {
-            new Thread(() -> {
+            disconnectExecutor.execute(() -> {
                 try {
                     conn.disconnect();
                 } catch (Exception ignored) {}
-            }).start();
+            });
         }
     }
 
@@ -202,7 +213,7 @@ public class AllowCors {
     public void fetchWithFragmentUa(String fullUrl, String method, String callbackId) {
         refreshWebViewUserAgent();
 
-        new Thread(() -> {
+        fetchExecutor.execute(() -> {
             boolean acquired = false;
             int statusCode = 0;
             String body = "";
@@ -348,6 +359,6 @@ public class AllowCors {
                     webView.evaluateJavascript(js, null);
                 });
             }
-        }).start();
+        });
     }
 }
