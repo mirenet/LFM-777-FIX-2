@@ -10,8 +10,8 @@ import androidx.annotation.Keep;
 
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLDecoder;
@@ -305,21 +305,29 @@ public class AllowCors {
                         : connection.getErrorStream();
 
                 if (inputStream != null) {
-                    ByteArrayOutputStream out = new ByteArrayOutputStream();
-                    byte[] buffer = new byte[4096];
-                    int read;
-                    while ((read = inputStream.read(buffer)) != -1) {
-                        out.write(buffer, 0, read);
+                    String encoding = "UTF-8";
+                    int charsetIdx = responseContentType.toLowerCase(Locale.ROOT).indexOf("charset=");
+                    if (charsetIdx != -1) {
+                        String rawCharset = responseContentType.substring(charsetIdx + "charset=".length());
+                        int semiIdx = rawCharset.indexOf(';');
+                        if (semiIdx != -1) {
+                            rawCharset = rawCharset.substring(0, semiIdx);
+                        }
+                        rawCharset = rawCharset.trim();
+                        if (!rawCharset.isEmpty()) {
+                            encoding = rawCharset;
+                        }
                     }
 
-                    byte[] rawBytes = out.toByteArray();
-                    String encoding = "UTF-8";
-                    if (responseContentType.contains("charset=")) {
-                        try {
-                            encoding = responseContentType.split("charset=")[1].split(";")[0].trim();
-                        } catch (Exception ignored) {}
+                    StringBuilder sb = new StringBuilder();
+                    try (InputStreamReader reader = new InputStreamReader(inputStream, encoding)) {
+                        char[] buffer = new char[16384];
+                        int read;
+                        while ((read = reader.read(buffer)) != -1) {
+                            sb.append(buffer, 0, read);
+                        }
                     }
-                    body = new String(rawBytes, encoding);
+                    body = sb.toString();
                 }
             } catch (Exception e) {
                 isNetworkError = true;
