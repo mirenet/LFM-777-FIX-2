@@ -211,7 +211,7 @@ public class AllowCors {
     @Keep
     @JavascriptInterface
     public void fetchWithFragmentUa(String fullUrl, String method, String callbackId) {
-        refreshWebViewUserAgent();
+        //refreshWebViewUserAgent();
 
         fetchExecutor.execute(() -> {
             boolean acquired = false;
